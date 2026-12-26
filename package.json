@@ -2,7 +2,7 @@
   "$schema": "https://www.raycast.com/schemas/extension.json",
   "name": "happ-vpn",
   "title": "Happ VPN",
-  "description": "Connect, disconnect, switch countries, and test ping in Happ VPN.",
+  "description": "Connect, disconnect, switch countries, test ping, and view status widgets for Happ VPN.",
   "icon": "icon.png",
   "author": "user_fb2826b29bbab02dfe18",
   "license": "MIT",
@@ -72,6 +72,40 @@
       "subtitle": "Happ VPN",
       "description": "Manage Happ VPN connection, active country, ping test, and routing",
       "mode": "view"
+    }
+  ],
+  "widgets": [
+    {
+      "name": "vpn-status",
+      "title": "VPN Status",
+      "description": "View current Happ VPN connection state and active country, and connect or disconnect in one click",
+      "interval": "1m"
+    },
+    {
+      "name": "quick-countries",
+      "title": "Quick Countries",
+      "description": "View top Happ VPN countries sorted by lowest ping and switch servers directly from Root Search",
+      "interval": "5m",
+      "preferences": [
+        {
+          "name": "layout",
+          "type": "dropdown",
+          "required": false,
+          "default": "tiles",
+          "title": "Layout",
+          "description": "Display countries as side-by-side tiles or compact rows.",
+          "data": [
+            {
+              "title": "Tiles",
+              "value": "tiles"
+            },
+            {
+              "title": "Rows",
+              "value": "rows"
+            }
+          ]
+        }
+      ]
     }
   ],
   "dependencies": {
