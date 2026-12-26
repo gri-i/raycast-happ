@@ -1,4 +1,15 @@
-import { Action, ActionPanel, Icon, Keyboard, launchCommand, LaunchType, showToast, Toast, Widget } from "@raycast/api";
+import {
+  Action,
+  ActionPanel,
+  Color,
+  Icon,
+  Keyboard,
+  launchCommand,
+  LaunchType,
+  showToast,
+  Toast,
+  Widget,
+} from "@raycast/api";
 import { useCachedPromise } from "@raycast/utils";
 import { getCountryFlag, recordDiscoveredServer } from "../lib/countries";
 import { normalizeServerNameToEnglish } from "../lib/country-names";
@@ -27,31 +38,20 @@ export default function VpnStatusWidget() {
   const activeFlag = activeRawName ? getCountryFlag(activeRawName) : "🌐";
   const activeSubTitle = status?.subscriptions.find((s) => s.id === status.activeServer?.subscriptionId)?.title ?? null;
 
-  let title = "Checking Happ VPN...";
-  let subtitle: string | undefined;
-
-  if (error && !status) {
-    title = "Couldn't check Happ VPN";
-    subtitle = "Check Happ Desktop and reload";
-  } else if (status && !status.installed) {
-    title = "Happ Desktop not installed";
-    subtitle = "Install Happ Desktop or configure its path in preferences";
-  } else if (status?.connected) {
-    title = activeDisplayName ? `Connected · ${activeFlag} ${activeDisplayName}` : "Happ VPN Connected";
-    subtitle =
-      [
-        activeSubTitle,
-        status.activeServer?.host ? `${status.activeServer.host}:${status.activeServer.port ?? 443}` : null,
-        status.coreProcesses.length > 0 ? `Core: ${status.coreProcesses.join(", ")}` : null,
-      ]
-        .filter(Boolean)
-        .join(" · ") || "Tunnel active";
-  } else if (status) {
-    title = "Happ VPN Disconnected";
-    subtitle = activeDisplayName
-      ? `Last server: ${activeFlag} ${activeDisplayName}`
-      : "Click or press Enter to connect";
-  }
+  const isConnected = Boolean(status?.connected);
+  const ringColor = isConnected ? Color.Green : Color.Red;
+  const valueText = isConnected
+    ? activeDisplayName
+      ? `${activeFlag} ${activeDisplayName}`
+      : "Connected"
+    : "Disconnected";
+  const subtitleText = isConnected
+    ? activeSubTitle
+      ? `Connected · ${activeSubTitle}`
+      : "Connected"
+    : activeDisplayName
+      ? `${activeFlag} ${activeDisplayName}`
+      : "Click to connect";
 
   async function handleToggleConnection() {
     const current = status ?? (await getHappStatus());
@@ -89,43 +89,62 @@ export default function VpnStatusWidget() {
     toast.title = targetConnected ? `Connected${serverLabel}` : "Disconnected";
   }
 
+  const actionPanel = (
+    <ActionPanel>
+      {status?.installed !== false && (
+        <Action
+          title={isConnected ? "Disconnect VPN" : "Connect VPN"}
+          icon={isConnected ? Icon.Power : Icon.Wifi}
+          onAction={handleToggleConnection}
+        />
+      )}
+      <Action
+        title="Select Country"
+        icon={Icon.Globe}
+        onAction={() => launchCommand({ name: "countries", type: LaunchType.UserInitiated })}
+      />
+      <Action
+        title="Test Ping"
+        icon={Icon.Bolt}
+        onAction={() => launchCommand({ name: "ping", type: LaunchType.UserInitiated })}
+      />
+      <Action
+        title="Open VPN Control"
+        icon={Icon.AppWindowList}
+        onAction={() => launchCommand({ name: "index", type: LaunchType.UserInitiated })}
+      />
+      <Action
+        title="Reload"
+        icon={Icon.ArrowClockwise}
+        shortcut={Keyboard.Shortcut.Common.Refresh}
+        onAction={revalidate}
+      />
+    </ActionPanel>
+  );
+
   return (
-    <Widget.Status
-      isLoading={isLoading}
-      title={title}
-      subtitle={subtitle}
-      actions={
-        <ActionPanel>
-          {status?.installed !== false && (
-            <Action
-              title={status?.connected ? "Disconnect VPN" : "Connect VPN"}
-              icon={status?.connected ? Icon.Power : Icon.Wifi}
-              onAction={handleToggleConnection}
-            />
-          )}
-          <Action
-            title="Select Country"
-            icon={Icon.Globe}
-            onAction={() => launchCommand({ name: "countries", type: LaunchType.UserInitiated })}
-          />
-          <Action
-            title="Test Ping"
-            icon={Icon.Bolt}
-            onAction={() => launchCommand({ name: "ping", type: LaunchType.UserInitiated })}
-          />
-          <Action
-            title="Open VPN Control"
-            icon={Icon.AppWindowList}
-            onAction={() => launchCommand({ name: "index", type: LaunchType.UserInitiated })}
-          />
-          <Action
-            title="Reload"
-            icon={Icon.ArrowClockwise}
-            shortcut={Keyboard.Shortcut.Common.Refresh}
-            onAction={revalidate}
-          />
-        </ActionPanel>
-      }
-    />
+    <Widget.Gauges isLoading={isLoading} variant={Widget.Gauges.Variant.Ring} actions={actionPanel}>
+      {error ? (
+        <Widget.EmptyState title="Couldn't check Happ VPN" subtitle="Check Happ Desktop and reload" />
+      ) : (
+        <Widget.EmptyState
+          title="Happ Desktop not installed"
+          subtitle="Install Happ Desktop or set its path in preferences"
+        />
+      )}
+
+      {status?.installed && (
+        <Widget.Gauges.Item
+          id="happ-vpn-toggle"
+          title={isConnected ? "Happ VPN Connected" : "Happ VPN Disconnected"}
+          value={valueText}
+          subtitle={subtitleText}
+          fraction={1}
+          color={ringColor}
+          icon={{ source: Icon.Power, tintColor: ringColor }}
+          actions={actionPanel}
+        />
+      )}
+    </Widget.Gauges>
   );
 }
