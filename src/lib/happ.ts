@@ -186,15 +186,83 @@ function parseHappSubscriptionLog(knownIds: number[], activeSubId: number | null
 }
 
 async function getWindowsStatus(customPath?: string): Promise<HappStatus> {
+  const customPathB64 = customPath ? Buffer.from(customPath, "utf8").toString("base64") : "";
   const psScript = `
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $ErrorActionPreference = 'SilentlyContinue'
+$customHappPath = if ('${customPathB64}') { [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${customPathB64}')) } else { $null }
 $appRunning = [bool](Get-Process -Name 'Happ')
 $svc = Get-Service -Name 'HappService'
 $serviceRunning = ($null -ne $svc -and $svc.Status -eq 'Running')
-$coreProcs = @(Get-Process -Name 'xray', 'sing-box', 'tun2proxy-bin')
-$coreNames = @($coreProcs | ForEach-Object { $_.ProcessName } | Select-Object -Unique)
-$coreIds = @($coreProcs | ForEach-Object { $_.Id })
+$regCmd = (Get-ItemProperty 'Registry::HKEY_CLASSES_ROOT\\happ\\shell\\open\\command').'(default)'
+$rawCoreProcs = @(Get-Process -Name 'xray', 'sing-box', 'tun2proxy-bin')
+$coreNames = @()
+$coreIds = @()
+if ($rawCoreProcs.Count -gt 0) {
+  $happDirs = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+  function Add-HappDir([string]$exeOrCmd) {
+    if ([string]::IsNullOrWhiteSpace($exeOrCmd)) { return }
+    $exe = $null
+    if ($exeOrCmd -match '^"([^"]+)"') { $exe = $Matches[1] }
+    elseif ($exeOrCmd -match '^(\\S+)') { $exe = $Matches[1] }
+    if ($exe) {
+      try {
+        $dir = [System.IO.Path]::GetDirectoryName($exe)
+        if ($dir) { [void]$happDirs.Add($dir.TrimEnd('\\') + '\\') }
+      } catch {}
+    }
+  }
+  function Test-UnderHappDir([string]$exePath) {
+    if ([string]::IsNullOrWhiteSpace($exePath)) { return $false }
+    foreach ($dir in $happDirs) {
+      if ($exePath.StartsWith($dir, [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
+    }
+    return $false
+  }
+
+  Add-HappDir $customHappPath
+  Add-HappDir $regCmd
+  Add-HappDir 'C:\\Program Files\\FlyFrogLLC\\Happ\\Happ.exe'
+  Add-HappDir 'C:\\Program Files (x86)\\FlyFrogLLC\\Happ\\Happ.exe'
+  if ($env:LOCALAPPDATA) { Add-HappDir "$env:LOCALAPPDATA\\Programs\\Happ\\Happ.exe" }
+
+  $svcCim = Get-CimInstance Win32_Service -Filter "Name='HappService'"
+  if ($null -ne $svcCim) { Add-HappDir $svcCim.PathName }
+  $cimProcs = @(Get-CimInstance Win32_Process -Filter "Name='Happ.exe' OR Name='happd.exe' OR Name='xray.exe' OR Name='sing-box.exe' OR Name='tun2proxy-bin.exe'")
+
+  if ($cimProcs.Count -gt 0) {
+    $happOwnerPids = [System.Collections.Generic.HashSet[int]]::new()
+    if ($null -ne $svcCim -and $svcCim.ProcessId -gt 0) { [void]$happOwnerPids.Add([int]$svcCim.ProcessId) }
+    foreach ($p in $cimProcs) {
+      if ($p.Name -eq 'Happ.exe' -or $p.Name -eq 'happd.exe') {
+        [void]$happOwnerPids.Add([int]$p.ProcessId)
+        Add-HappDir $p.ExecutablePath
+      }
+    }
+    $coreCandidates = @($cimProcs | Where-Object { $_.Name -eq 'xray.exe' -or $_.Name -eq 'sing-box.exe' -or $_.Name -eq 'tun2proxy-bin.exe' })
+    $matchedCore = @{}
+    for ($pass = 0; $pass -lt 3; $pass++) {
+      $added = $false
+      foreach ($p in $coreCandidates) {
+        $procId = [int]$p.ProcessId
+        if ($matchedCore.ContainsKey($procId)) { continue }
+        $parentId = [int]$p.ParentProcessId
+        if ($happOwnerPids.Contains($parentId) -or (Test-UnderHappDir $p.ExecutablePath)) {
+          $matchedCore[$procId] = $p
+          [void]$happOwnerPids.Add($procId)
+          $added = $true
+        }
+      }
+      if (-not $added) { break }
+    }
+    $coreIds = @($matchedCore.Keys)
+    $coreNames = @($matchedCore.Values | ForEach-Object { $_.Name -replace '\\.exe$', '' } | Select-Object -Unique)
+  } else {
+    $matchedRaw = @($rawCoreProcs | Where-Object { Test-UnderHappDir $_.Path })
+    $coreIds = @($matchedRaw | ForEach-Object { $_.Id })
+    $coreNames = @($matchedRaw | ForEach-Object { $_.ProcessName } | Select-Object -Unique)
+  }
+}
 $ports = @()
 if ($coreIds.Count -gt 0) {
   $ports = @(Get-NetTCPConnection -State Listen | Where-Object { $coreIds -contains $_.OwningProcess } | Select-Object -ExpandProperty LocalPort -Unique | Sort-Object)
@@ -205,7 +273,6 @@ $adapters = @(Get-NetAdapter | Where-Object { $_.Name -match 'happ' -or $_.Inter
 $inet = Get-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'
 $proxyEnabled = ($inet.ProxyEnable -eq 1)
 $proxyServer = if ($inet.ProxyServer) { [string]$inet.ProxyServer } else { $null }
-$regCmd = (Get-ItemProperty 'Registry::HKEY_CLASSES_ROOT\\happ\\shell\\open\\command').'(default)'
 $prefs = Get-ItemProperty 'HKCU:\\Software\\Happ\\OrganizationDefaults\\Preferences'
 $subPrefs = Get-ItemProperty 'HKCU:\\Software\\Happ\\OrganizationDefaults\\Preferences\\Subscriptions'
 $subIdsRaw = if ($null -ne $subPrefs -and $subPrefs.subsCollapsedSections) { [string]$subPrefs.subsCollapsedSections } else { $null }
@@ -539,7 +606,36 @@ async function launchHappMinimizedAndConnect(
     "utf8",
   ).toString("base64");
 
-  const setupScript = `
+  const backupScript = `
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = 'Stop'
+$prefsPath = 'HKCU:\\Software\\Happ\\OrganizationDefaults\\Preferences'
+$advPath = "$prefsPath\\AdvancedSettings"
+$subPath = "$prefsPath\\Subscriptions"
+$curAdv = if (Test-Path $advPath) { Get-ItemProperty $advPath -ErrorAction Stop } else { $null }
+$curSub = if (Test-Path $subPath) { Get-ItemProperty $subPath -ErrorAction Stop } else { $null }
+$backup = @{
+  hasMin = ($null -ne $curAdv -and $null -ne $curAdv.PSObject.Properties['startMinimized'])
+  minVal = if ($null -ne $curAdv -and $null -ne $curAdv.PSObject.Properties['startMinimized']) { $curAdv.startMinimized } else { $null }
+  hasPing = ($null -ne $curSub -and $null -ne $curSub.PSObject.Properties['subsPingOnOpen'])
+  pingVal = if ($null -ne $curSub -and $null -ne $curSub.PSObject.Properties['subsPingOnOpen']) { $curSub.subsPingOnOpen } else { $null }
+  hasConn = ($null -ne $curSub -and $null -ne $curSub.PSObject.Properties['subsConnectOnOpen'])
+  connVal = if ($null -ne $curSub -and $null -ne $curSub.PSObject.Properties['subsConnectOnOpen']) { $curSub.subsConnectOnOpen } else { $null }
+  hasType = ($null -ne $curSub -and $null -ne $curSub.PSObject.Properties['subsConnectTypeOnOpen'])
+  typeVal = if ($null -ne $curSub -and $null -ne $curSub.PSObject.Properties['subsConnectTypeOnOpen']) { $curSub.subsConnectTypeOnOpen } else { $null }
+}
+$backup | ConvertTo-Json -Compress
+`;
+
+  const backupRaw = await execPowerShell(backupScript, 5000);
+  if (!backupRaw) {
+    throw new Error("Failed to back up Happ startup settings.");
+  }
+  // Validate backup JSON before mutating any registry keys.
+  JSON.parse(backupRaw);
+  const backupB64 = Buffer.from(backupRaw, "utf8").toString("base64");
+
+  const applyScript = `
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $ErrorActionPreference = 'Stop'
 $data = ([System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${payloadB64}'))) | ConvertFrom-Json
@@ -549,19 +645,6 @@ $subPath = "$prefsPath\\Subscriptions"
 if (-not (Test-Path $prefsPath)) { New-Item -Path $prefsPath -Force | Out-Null }
 if (-not (Test-Path $advPath)) { New-Item -Path $advPath -Force | Out-Null }
 if (-not (Test-Path $subPath)) { New-Item -Path $subPath -Force | Out-Null }
-
-$curAdv = Get-ItemProperty $advPath -ErrorAction SilentlyContinue
-$curSub = Get-ItemProperty $subPath -ErrorAction SilentlyContinue
-$backup = @{
-  hasMin = ($null -ne $curAdv.PSObject.Properties['startMinimized'])
-  minVal = if ($null -ne $curAdv) { $curAdv.startMinimized } else { $null }
-  hasPing = ($null -ne $curSub.PSObject.Properties['subsPingOnOpen'])
-  pingVal = if ($null -ne $curSub) { $curSub.subsPingOnOpen } else { $null }
-  hasConn = ($null -ne $curSub.PSObject.Properties['subsConnectOnOpen'])
-  connVal = if ($null -ne $curSub) { $curSub.subsConnectOnOpen } else { $null }
-  hasType = ($null -ne $curSub.PSObject.Properties['subsConnectTypeOnOpen'])
-  typeVal = if ($null -ne $curSub) { $curSub.subsConnectTypeOnOpen } else { $null }
-}
 
 if ($null -ne $data.subscriptionId) {
   Set-ItemProperty -Path $prefsPath -Name 'lastSubscription' -Value ([int]$data.subscriptionId) -Type DWord
@@ -580,12 +663,37 @@ if ($data.pingOnOpen) {
 }
 Set-ItemProperty -Path $subPath -Name 'subsConnectOnOpen' -Value 'true' -Type String
 Set-ItemProperty -Path $subPath -Name 'subsConnectTypeOnOpen' -Value ([string]$data.connectType) -Type String
-$backup | ConvertTo-Json -Compress
 `;
 
-  const backupRaw = await execPowerShell(setupScript, 5000);
+  const restoreScript = `
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = 'Stop'
+$b = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${backupB64}')) | ConvertFrom-Json
+$advPath = 'HKCU:\\Software\\Happ\\OrganizationDefaults\\Preferences\\AdvancedSettings'
+$subPath = 'HKCU:\\Software\\Happ\\OrganizationDefaults\\Preferences\\Subscriptions'
+function Restore-RegString([string]$regPath, [string]$name, [bool]$hadValue, $val) {
+  if ($hadValue) {
+    if (-not (Test-Path $regPath)) { New-Item -Path $regPath -Force | Out-Null }
+    Set-ItemProperty -Path $regPath -Name $name -Value ([string]$val) -Type String
+  } elseif (Test-Path $regPath) {
+    $item = Get-ItemProperty -Path $regPath -ErrorAction Stop
+    if ($null -ne $item -and $null -ne $item.PSObject.Properties[$name]) {
+      Remove-ItemProperty -Path $regPath -Name $name
+    }
+  }
+}
+Restore-RegString $advPath 'startMinimized' ([bool]$b.hasMin) $b.minVal
+Restore-RegString $subPath 'subsPingOnOpen' ([bool]$b.hasPing) $b.pingVal
+Restore-RegString $subPath 'subsConnectOnOpen' ([bool]$b.hasConn) $b.connVal
+Restore-RegString $subPath 'subsConnectTypeOnOpen' ([bool]$b.hasType) $b.typeVal
+`;
+
+  let primaryError: unknown = null;
+  let status: HappStatus | undefined;
 
   try {
+    await execPowerShell(applyScript, 5000);
+
     const child = spawn(executablePath, ["--autostart"], {
       detached: true,
       stdio: "ignore",
@@ -596,30 +704,37 @@ $backup | ConvertTo-Json -Compress
     const watcher = enforceHappMinimizedOnWindows(2600);
     const totalWait = options.timeoutMs ?? 9000;
     const initialWait = options.connectType === "lastused" ? Math.min(4200, totalWait) : totalWait;
-    let status = await waitForConnectionState(true, initialWait, 350);
+    let current = await waitForConnectionState(true, initialWait, 350);
 
-    if (!status.connected && options.connectType === "lastused") {
+    if (!current.connected && options.connectType === "lastused") {
       await sendWindowsDeepLink(buildDeepLink("connect"), executablePath);
       const fallbackWatch = enforceHappMinimizedOnWindows(1800);
-      status = await waitForConnectionState(true, Math.max(3000, totalWait - initialWait), 350);
+      current = await waitForConnectionState(true, Math.max(3000, totalWait - initialWait), 350);
       await fallbackWatch;
     }
 
     await watcher;
-    return status;
-  } finally {
-    const backupB64 = Buffer.from(backupRaw || "{}", "utf8").toString("base64");
-    const restoreScript = `
-$b = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${backupB64}')) | ConvertFrom-Json
-$advPath = 'HKCU:\\Software\\Happ\\OrganizationDefaults\\Preferences\\AdvancedSettings'
-$subPath = 'HKCU:\\Software\\Happ\\OrganizationDefaults\\Preferences\\Subscriptions'
-if ($b.hasMin) { Set-ItemProperty -Path $advPath -Name 'startMinimized' -Value ([string]$b.minVal) -Type String } else { Remove-ItemProperty -Path $advPath -Name 'startMinimized' -ErrorAction SilentlyContinue }
-if ($b.hasPing) { Set-ItemProperty -Path $subPath -Name 'subsPingOnOpen' -Value ([string]$b.pingVal) -Type String } else { Remove-ItemProperty -Path $subPath -Name 'subsPingOnOpen' -ErrorAction SilentlyContinue }
-if ($b.hasConn) { Set-ItemProperty -Path $subPath -Name 'subsConnectOnOpen' -Value ([string]$b.connVal) -Type String } else { Remove-ItemProperty -Path $subPath -Name 'subsConnectOnOpen' -ErrorAction SilentlyContinue }
-if ($b.hasType) { Set-ItemProperty -Path $subPath -Name 'subsConnectTypeOnOpen' -Value ([string]$b.typeVal) -Type String } else { Remove-ItemProperty -Path $subPath -Name 'subsConnectTypeOnOpen' -ErrorAction SilentlyContinue }
-`;
-    await execPowerShell(restoreScript, 4000).catch(() => undefined);
+    status = current;
+  } catch (err) {
+    primaryError = err;
   }
+
+  try {
+    await execPowerShell(restoreScript, 4000);
+  } catch (restoreErr) {
+    const restoreMsg = restoreErr instanceof Error ? restoreErr.message : String(restoreErr);
+    if (primaryError) {
+      const primaryMsg = primaryError instanceof Error ? primaryError.message : String(primaryError);
+      throw new Error(`${primaryMsg} (Additionally, failed to restore Happ startup settings: ${restoreMsg})`);
+    }
+    throw new Error(`Failed to restore Happ startup settings: ${restoreMsg}`);
+  }
+
+  if (primaryError) {
+    throw primaryError;
+  }
+
+  return status!;
 }
 
 export async function triggerHappAction(action: HappDeepLinkAction): Promise<void> {

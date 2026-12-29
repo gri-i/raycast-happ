@@ -283,6 +283,14 @@ async function measureHttpsKeepAliveViaHttpProxy(
 ): Promise<EndpointPingResult> {
   return new Promise((resolve) => {
     const connectStart = performance.now();
+    const viaLabel = `VPN Proxy (127.0.0.1:${proxyPort})`;
+    let settled = false;
+    const finish = (result: EndpointPingResult) => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
+
     const req = http.request({
       host: "127.0.0.1",
       port: proxyPort,
@@ -294,12 +302,12 @@ async function measureHttpsKeepAliveViaHttpProxy(
     req.once("connect", (res, socket) => {
       if (res.statusCode !== 200) {
         socket.destroy();
-        resolve({
+        finish({
           label,
           target: hostname,
           rttMs: null,
           handshakeMs: null,
-          via: `Xray Proxy 127.0.0.1:${proxyPort}`,
+          via: viaLabel,
           error: `Proxy CONNECT HTTP ${res.statusCode}`,
         });
         return;
@@ -310,44 +318,74 @@ async function measureHttpsKeepAliveViaHttpProxy(
         servername: hostname,
       });
 
+      const handshakeTimer = setTimeout(() => {
+        tlsSocket.destroy();
+        finish({
+          label,
+          target: hostname,
+          rttMs: null,
+          handshakeMs: null,
+          via: viaLabel,
+          error: "TLS handshake timed out",
+        });
+      }, 7000);
+
+      const onCloseBeforeHandshake = () => {
+        clearTimeout(handshakeTimer);
+        finish({
+          label,
+          target: hostname,
+          rttMs: null,
+          handshakeMs: null,
+          via: viaLabel,
+          error: "TLS connection closed before handshake completed",
+        });
+      };
+
       tlsSocket.once("secureConnect", async () => {
+        clearTimeout(handshakeTimer);
+        tlsSocket.off("close", onCloseBeforeHandshake);
         try {
           await sendRawHttp204OnTls(tlsSocket, hostname, reqPath);
           const handshakeMs = Math.round(performance.now() - connectStart);
           const rtt1 = await sendRawHttp204OnTls(tlsSocket, hostname, reqPath);
           const rtt2 = await sendRawHttp204OnTls(tlsSocket, hostname, reqPath);
           tlsSocket.destroy();
-          resolve({
+          finish({
             label,
             target: hostname,
             rttMs: Math.round((rtt1 + rtt2) / 2),
             handshakeMs,
-            via: `VPN Proxy (127.0.0.1:${proxyPort})`,
+            via: viaLabel,
           });
         } catch (err) {
           tlsSocket.destroy();
-          resolve({
+          finish({
             label,
             target: hostname,
             rttMs: null,
             handshakeMs: null,
-            via: `VPN Proxy (127.0.0.1:${proxyPort})`,
+            via: viaLabel,
             error: err instanceof Error ? err.message : String(err),
           });
         }
       });
 
       tlsSocket.once("error", (err) => {
+        clearTimeout(handshakeTimer);
+        tlsSocket.off("close", onCloseBeforeHandshake);
         tlsSocket.destroy();
-        resolve({
+        finish({
           label,
           target: hostname,
           rttMs: null,
           handshakeMs: null,
-          via: `VPN Proxy (127.0.0.1:${proxyPort})`,
+          via: viaLabel,
           error: err.message,
         });
       });
+
+      tlsSocket.once("close", onCloseBeforeHandshake);
     });
 
     req.once("timeout", () => {
@@ -355,12 +393,12 @@ async function measureHttpsKeepAliveViaHttpProxy(
     });
 
     req.once("error", (err) => {
-      resolve({
+      finish({
         label,
         target: hostname,
         rttMs: null,
         handshakeMs: null,
-        via: `VPN Proxy (127.0.0.1:${proxyPort})`,
+        via: viaLabel,
         error: err.message,
       });
     });
